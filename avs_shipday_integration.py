@@ -175,11 +175,20 @@ class AVSShipdayIntegration:
             address_parts = [part for part in address_parts if part]
             full_address = ', '.join(address_parts) if address_parts else 'Address not provided'
 
-        # AVS sends the customer's CIF (e.g. "R014627256") in subject_phone, and the real
-        # phone number at the end of additional_information ("<notes> - <phone number>").
-        cif = field('subject_phone')
-        additional_info = field('additional_information', 'additionalInformation')
-        phone = self._extract_phone(additional_info) or self._extract_phone(cif) or self.PLACEHOLDER_PHONE
+        subject_phone = field('subject_phone')
+        # Notes for the driver; drop the leading " - " AVS sends when there are no notes
+        additional_info = field('additional_information', 'additionalInformation').lstrip(' -').strip()
+
+        # The customer's CIF (e.g. "R014627256") is shown to the driver. AVS originally sent
+        # it in subject_phone; also accept a dedicated field if they add one.
+        cif = field('subject_cif', 'cif', 'customer_cif')
+        if not cif and self._looks_like_cif(subject_phone):
+            cif = subject_phone
+
+        # subject_phone now carries the real phone number; fall back to the number at the
+        # end of additional_information ("<notes> - <phone number>")
+        phone = (self._extract_phone(subject_phone) or self._extract_phone(additional_info)
+                 or self.PLACEHOLDER_PHONE)
 
         return {
             'activityId': field('customer_reference'),
@@ -194,20 +203,26 @@ class AVSShipdayIntegration:
             'originalPayload': avs_data
         }
 
+    @staticmethod
+    def _looks_like_cif(value: str) -> bool:
+        """AVS customer CIFs look like "R014627256" (R followed by digits)."""
+        return bool(value) and re.fullmatch(r'[Rr]\d{6,}', value.strip()) is not None
+
     # Used when AVS provides no usable phone number (Shipday requires one)
     PLACEHOLDER_PHONE = '08000000000'
 
     @staticmethod
     def _extract_phone(text: str) -> str:
         """Return the last phone-number-like value in text (10-14 digits, optional +,
-        spaces/dashes allowed inside), or '' if none. CIFs like R014627256 don't match."""
+        spaces/dashes/brackets allowed inside, e.g. "+234(810)9610365"), or '' if none.
+        CIFs like R014627256 don't match."""
         if not text:
             return ''
         # AVS separates notes from the phone number with " - "; check the last segment first
         for segment in reversed(re.split(r'\s+-\s+', text)):
-            matches = re.findall(r'(?<![\w])\+?\d[\d\s-]{8,18}\d(?![\w])', segment)
+            matches = re.findall(r'(?<![\w])\+?\(?\d[\d\s()-]{8,20}\d(?![\w])', segment)
             for candidate in reversed(matches):
-                digits = re.sub(r'[\s-]', '', candidate)
+                digits = re.sub(r'[\s()-]', '', candidate)
                 if 10 <= len(digits.lstrip('+')) <= 14:
                     return digits
         return ''
