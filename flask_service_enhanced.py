@@ -2122,6 +2122,20 @@ def _fetch_shipday_order_with_retry(integration, order_number: str, attempts: in
     return None
 
 
+def _shipday_visit_date(order: dict) -> str:
+    """When the driver actually visited, from a Shipday order lookup (activityLog).
+
+    Used when resending old results so AVS gets the real visit date, not today's.
+    Falls back to now if Shipday has no delivery/failed/arrived time.
+    """
+    log = (order or {}).get("activityLog") or {}
+    for key in ("deliveryTime", "failedDeliveryTime", "arrivedTime"):
+        value = log.get(key)
+        if value:
+            return value
+    return datetime.utcnow().isoformat() + 'Z'
+
+
 @app.route("/api/v1/admin/refire-orders", methods=["POST"])
 @require_api_key
 def refire_orders():
@@ -2219,7 +2233,7 @@ def refire_orders():
                 verification_details = {
                     "customerName": customer_name,
                     "address": address,
-                    "visitDate": datetime.utcnow().isoformat() + 'Z',
+                    "visitDate": _shipday_visit_date(fresh_order),
                     "verificationStatus": VerificationStatus.FAILED.value,
                     "comments": AVS_FAILURE_COMMENT,
                     "reportUrl": tracking_url or "https://avs-shipday-production.onrender.com",
@@ -2236,7 +2250,7 @@ def refire_orders():
                 verification_details = {
                     "customerName": customer_name,
                     "address": address,
-                    "visitDate": datetime.utcnow().isoformat() + 'Z',
+                    "visitDate": _shipday_visit_date(fresh_order),
                     "verificationStatus": VerificationStatus.SUCCESS.value,
                     "comments": AVS_SUCCESS_COMMENT,
                     "reportUrl": tracking_url or "https://avs-shipday-production.onrender.com",
@@ -2427,7 +2441,7 @@ def refire_all():
                 verification_details = {
                     "customerName": customer_name,
                     "address": address,
-                    "visitDate": datetime.utcnow().isoformat() + 'Z',
+                    "visitDate": _shipday_visit_date(fresh_order),
                     "verificationStatus": VerificationStatus.SUCCESS.value,
                     "comments": AVS_SUCCESS_COMMENT,
                     "reportUrl": tracking_url or "https://avs-shipday-production.onrender.com",
@@ -2444,7 +2458,7 @@ def refire_all():
                 verification_details = {
                     "customerName": customer_name,
                     "address": address,
-                    "visitDate": datetime.utcnow().isoformat() + 'Z',
+                    "visitDate": _shipday_visit_date(fresh_order),
                     "verificationStatus": VerificationStatus.RETURNED.value,
                     "comments": "Verification returned - order still pending in Shipday",
                     "reportUrl": tracking_url or "https://avs-shipday-production.onrender.com",
