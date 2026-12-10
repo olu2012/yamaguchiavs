@@ -2321,6 +2321,71 @@ def recent_avs_requests():
     return jsonify({"count": len(rows), "requests": rows})
 
 
+@app.route("/api/v1/admin/avs-submissions", methods=["GET", "POST"])
+@require_api_key
+def avs_submissions():
+    """Look up what we have sent to AVS (permanent log, kept since this feature was added).
+    ---
+    tags:
+      - Admin
+    security:
+      - ApiKeyAuth: []
+      - BearerAuth: []
+    parameters:
+      - name: activity_id
+        in: query
+        type: string
+        description: One or more activity IDs, comma separated (GET)
+      - name: since
+        in: query
+        type: string
+        description: UTC start, e.g. 2026-12-10 or 2026-12-10 08:00:00
+      - name: until
+        in: query
+        type: string
+        description: UTC end
+      - name: limit
+        in: query
+        type: integer
+        default: 500
+      - in: body
+        name: body
+        description: (POST) {"activity_ids": [...]} for long lists
+        schema:
+          type: object
+          properties:
+            activity_ids:
+              type: array
+              items:
+                type: string
+    responses:
+      200:
+        description: Submissions (newest first) plus which requested IDs have none
+    """
+    body = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+    ids = body.get("activity_ids") or [a.strip() for a in (request.args.get("activity_id") or "").split(",") if a.strip()]
+    try:
+        limit = max(1, min(int(request.args.get("limit", body.get("limit", 500))), 5000))
+    except ValueError:
+        limit = 500
+    since = request.args.get("since") or body.get("since")
+    until = request.args.get("until") or body.get("until")
+    if ids:
+        # SQLite caps bound parameters, so look up long ID lists in chunks
+        rows = []
+        for i in range(0, len(ids), 500):
+            rows += order_cache.submissions(ids[i:i + 500], since, until, 5000)
+    else:
+        rows = order_cache.submissions(None, since, until, limit)
+    result = {"count": len(rows), "submissions": rows}
+    if ids:
+        found = {r["activity_id"] for r in rows}
+        succeeded = {r["activity_id"] for r in rows if r["success"]}
+        result["never_submitted"] = [a for a in ids if a not in found]
+        result["only_failed_attempts"] = [a for a in ids if a in found and a not in succeeded]
+    return jsonify(result)
+
+
 @app.route("/api/v1/admin/refire-all", methods=["POST"])
 @require_api_key
 def refire_all():

@@ -136,3 +136,67 @@ def recent_raw_requests(limit: int = 5) -> list:
     except Exception as e:
         logger.error(f"[order_cache] Failed to read raw AVS requests: {e}")
         return []
+
+
+# --- AVS submission log ------------------------------------------------------
+# Permanent record of every result we send to AVS, so we can prove what was
+# reported (Render logs only keep 30 days). Never pruned; rows are small.
+
+
+def _submission_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(_DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS avs_submissions ("
+        "  id                  INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  activity_id         TEXT NOT NULL,"
+        "  verification_status INTEGER,"
+        "  success             INTEGER NOT NULL,"
+        "  status_code         INTEGER,"
+        "  response            TEXT,"
+        "  submitted_at        DATETIME DEFAULT CURRENT_TIMESTAMP"
+        ")"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_avs_submissions_activity ON avs_submissions (activity_id)")
+    return conn
+
+
+def log_submission(activity_id: str, verification_status, success: bool,
+                   status_code, response: str) -> None:
+    """Record one AVS submission attempt (successful or not)."""
+    try:
+        with _submission_conn() as conn:
+            conn.execute(
+                "INSERT INTO avs_submissions (activity_id, verification_status, success, status_code, response) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (str(activity_id), verification_status, 1 if success else 0, status_code, (response or "")[:2000]),
+            )
+    except Exception as e:
+        logger.error(f"[order_cache] Failed to log AVS submission: {e}")
+
+
+def submissions(activity_ids: list | None = None, since: str | None = None,
+                until: str | None = None, limit: int = 500) -> list:
+    """Return logged AVS submissions, newest first. Times are UTC 'YYYY-MM-DD HH:MM:SS'."""
+    query = "SELECT activity_id, verification_status, success, status_code, response, submitted_at FROM avs_submissions"
+    clauses, params = [], []
+    if activity_ids:
+        clauses.append(f"activity_id IN ({','.join('?' * len(activity_ids))})")
+        params += [str(a) for a in activity_ids]
+    if since:
+        clauses.append("submitted_at >= ?")
+        params.append(since)
+    if until:
+        clauses.append("submitted_at <= ?")
+        params.append(until)
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit))
+    try:
+        with _submission_conn() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [{"activity_id": r[0], "verification_status": r[1], "success": bool(r[2]),
+                 "status_code": r[3], "response": r[4], "submitted_at": r[5]} for r in rows]
+    except Exception as e:
+        logger.error(f"[order_cache] Failed to read AVS submissions: {e}")
+        return []

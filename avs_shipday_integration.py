@@ -357,6 +357,9 @@ class AVSShipdayIntegration:
             print(f"[AVS] Response Status: {response.status_code}")
             print(f"[AVS] Response Body: {response.text[:500] if response.text else 'empty'}")
 
+            order_cache.log_submission(activity_id, avs_response.get('verificationStatus'),
+                                       response.status_code == 200, response.status_code, response.text)
+
             if response.status_code == 200:
                 try:
                     response_json = response.json()
@@ -378,6 +381,7 @@ class AVSShipdayIntegration:
                 }
 
         except Exception as e:
+            order_cache.log_submission(activity_id, None, False, None, f"Exception: {e}")
             return {
                 "success": False,
                 "status_code": 500,
