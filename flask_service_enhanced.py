@@ -4,6 +4,7 @@ Provides REST API endpoints for bidirectional AVS and Shipday integration.
 """
 
 import os
+import re
 import json
 import logging
 import hmac
@@ -1351,12 +1352,15 @@ def _process_and_submit_to_avs(order_id, activity_id, delivery, visit_date,
         }
 
         logger.info(f"[Phase 2] Submitting to AVS for activityId: {activity_id} with {len(photos)} photo(s)")
+        # Runs in a background thread, so retry AVS outages here; the sweep catches anything still missing
         avs_result = integration.submit_verification_result(
             activity_id=activity_id,
             shipday_order_data={},
-            verification_details=verification_details
+            verification_details=verification_details,
+            max_attempts=3
         )
-        logger.info(f"[Phase 2] AVS submission result: success={avs_result.get('success')}, status={avs_result.get('status_code')}")
+        logger.info(f"[Phase 2] AVS submission result: success={avs_result.get('success')}, "
+                    f"status={avs_result.get('status_code')}, attempts={avs_result.get('attempts')}")
         return avs_result
 
     except Exception as e:
@@ -2136,6 +2140,48 @@ def _shipday_visit_date(order: dict) -> str:
     return datetime.utcnow().isoformat() + 'Z'
 
 
+def _verification_details_from_shipday(order: dict, status: str, photos: list) -> dict:
+    """AVS result for a Shipday order (from GET /orders/{orderNumber}).
+
+    status is "success" or "failed". Used by the refire endpoint and the sweep,
+    so a resent result always looks the same.
+    """
+    customer = order.get("customer") or {}
+    customer_name = customer.get("name") or ""
+    details = {
+        "customerName": customer_name,
+        "address": customer.get("address") or "",
+        "visitDate": _shipday_visit_date(order),
+        "reportUrl": order.get("trackingLink") or order.get("trackingUrl") or "https://avs-shipday-production.onrender.com",
+        "photos": photos,
+    }
+    if status == "failed":
+        details.update({
+            "verificationStatus": VerificationStatus.FAILED.value,
+            "comments": AVS_FAILURE_COMMENT,
+            "addressExists": False,
+            "isResidentialAddress": False,
+            "isCustomerResidence": False,
+            "isCustomerKnown": False,
+            "relationshipWithPersonMet": "Not applicable",
+            "nameOfPersonMet": "Not applicable",
+            "easeOfLocation": "Hard",
+        })
+    else:
+        details.update({
+            "verificationStatus": VerificationStatus.SUCCESS.value,
+            "comments": AVS_SUCCESS_COMMENT,
+            "addressExists": True,
+            "isResidentialAddress": True,
+            "isCustomerResidence": True,
+            "isCustomerKnown": True,
+            "relationshipWithPersonMet": "Self",
+            "nameOfPersonMet": customer_name or "Not specified",
+            "easeOfLocation": "Medium",
+        })
+    return details
+
+
 @app.route("/api/v1/admin/refire-orders", methods=["POST"])
 @require_api_key
 def refire_orders():
@@ -2223,46 +2269,7 @@ def refire_orders():
             photos = _extract_pod_photos_from_shipday_order(fresh_order, label="Refire")
             logger.info(f"[Refire] Order {order_id} — {len(photos)} photo(s) downloaded")
 
-            # Extract customer/delivery details from Shipday API response structure
-            customer = fresh_order.get("customer") or {}
-            customer_name = customer.get("name") or ""
-            address = customer.get("address") or ""
-            tracking_url = fresh_order.get("trackingLink") or fresh_order.get("trackingUrl") or ""
-
-            if status == "failed":
-                verification_details = {
-                    "customerName": customer_name,
-                    "address": address,
-                    "visitDate": _shipday_visit_date(fresh_order),
-                    "verificationStatus": VerificationStatus.FAILED.value,
-                    "comments": AVS_FAILURE_COMMENT,
-                    "reportUrl": tracking_url or "https://avs-shipday-production.onrender.com",
-                    "addressExists": False,
-                    "isResidentialAddress": False,
-                    "isCustomerResidence": False,
-                    "isCustomerKnown": False,
-                    "relationshipWithPersonMet": "Not applicable",
-                    "nameOfPersonMet": "Not applicable",
-                    "easeOfLocation": "Hard",
-                    "photos": photos
-                }
-            else:
-                verification_details = {
-                    "customerName": customer_name,
-                    "address": address,
-                    "visitDate": _shipday_visit_date(fresh_order),
-                    "verificationStatus": VerificationStatus.SUCCESS.value,
-                    "comments": AVS_SUCCESS_COMMENT,
-                    "reportUrl": tracking_url or "https://avs-shipday-production.onrender.com",
-                    "addressExists": True,
-                    "isResidentialAddress": True,
-                    "isCustomerResidence": True,
-                    "isCustomerKnown": True,
-                    "relationshipWithPersonMet": "Self",
-                    "nameOfPersonMet": customer_name or "Not specified",
-                    "easeOfLocation": "Medium",
-                    "photos": photos
-                }
+            verification_details = _verification_details_from_shipday(fresh_order, status, photos)
 
             if dry_run:
                 # Build the payload but do not submit — return it in full
@@ -2509,6 +2516,206 @@ def refire_all():
             results.append({"order_id": order_id, "activity_id": activity_id, "error": str(e)})
 
     return jsonify({"results": results, "total": len(results)})
+
+
+# ==================== AVS SWEEP ====================
+# Safety net for results that never reached AVS: a lost webhook, a restart during
+# the 60s POD wait, or AVS answering 5xx. Every SWEEP_INTERVAL_MINUTES one worker
+# lists recent Shipday orders and resends those that are delivered/failed but have
+# no successful AVS submission in our log.
+
+SWEEP_ENABLED = os.getenv("SWEEP_ENABLED", "true").lower() == "true"
+SWEEP_INTERVAL_MINUTES = int(os.getenv("SWEEP_INTERVAL_MINUTES", 30))
+SWEEP_LOOKBACK_DAYS = int(os.getenv("SWEEP_LOOKBACK_DAYS", 14))
+# Leave fresh orders to the webhook path (60s POD wait + up to 3 AVS attempts)
+SWEEP_MIN_AGE_MINUTES = int(os.getenv("SWEEP_MIN_AGE_MINUTES", 60))
+# Minimum gap after a failed attempt before the sweep tries that order again
+SWEEP_RETRY_GAP_MINUTES = int(os.getenv("SWEEP_RETRY_GAP_MINUTES", 120))
+# After this many failed attempts the sweep stops and only reports the order
+SWEEP_MAX_FAILED_ATTEMPTS = int(os.getenv("SWEEP_MAX_FAILED_ATTEMPTS", 8))
+# The submission log started 2026-12-10 16:22 UTC. Orders finished before then with
+# nothing logged were most likely sent already, so they are left alone.
+SWEEP_NOT_BEFORE = os.getenv("SWEEP_NOT_BEFORE", "2026-12-10T16:30:00Z")
+SWEEP_STATUSES = {"ALREADY_DELIVERED": "success", "FAILED_DELIVERY": "failed"}
+
+_GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_sweep_lock = threading.Lock()
+
+
+def _parse_utc(value) -> Optional[datetime]:
+    """Parse '2026-12-11T16:14:36Z' or '2026-12-11 16:14:36' as naive UTC."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "").replace("T", " ")[:19])
+    except ValueError:
+        return None
+
+
+def _query_recent_shipday_orders(integration, lookback_days: int) -> list:
+    """All Shipday orders placed in the last lookback_days, paging 100 at a time."""
+    now = datetime.utcnow()
+    start = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    orders, cursor, page = [], 1, 100
+    while True:
+        for attempt in range(4):
+            code, data = integration.query_shipday_orders(start, end, None, cursor, cursor + page - 1)
+            if code != 429:
+                break
+            time.sleep(2 ** (attempt + 2))
+        if code != 200 or not isinstance(data, list):
+            raise RuntimeError(f"Shipday order query failed at cursor {cursor}: {code} {str(data)[:200]}")
+        orders += data
+        if len(data) < page:
+            return orders
+        cursor += page
+        time.sleep(1)
+
+
+def run_avs_sweep(dry_run: bool = False, lookback_days: Optional[int] = None) -> Dict:
+    """Find finished Shipday orders with no successful AVS submission and resend them."""
+    if not _sweep_lock.acquire(blocking=False):
+        return {"skipped": "A sweep is already running in this worker"}
+    try:
+        integration = get_integration()
+        now = datetime.utcnow()
+        not_before = _parse_utc(SWEEP_NOT_BEFORE)
+        min_done = now - timedelta(minutes=SWEEP_MIN_AGE_MINUTES)
+        retry_after = now - timedelta(minutes=SWEEP_RETRY_GAP_MINUTES)
+
+        finished = []
+        for o in _query_recent_shipday_orders(integration, lookback_days or SWEEP_LOOKBACK_DAYS):
+            status = SWEEP_STATUSES.get(o.get("status"))
+            number = o.get("orderNumber") or ""
+            done = _parse_utc(o.get("deliveryTime") or o.get("failedDeliveryTime"))
+            if status and _GUID_RE.match(number) and done and done <= min_done:
+                finished.append({"activity_id": number, "order_id": o.get("orderId"),
+                                 "status": status, "finished_at": done.isoformat() + "Z"})
+
+        summary = order_cache.submission_summary([f["activity_id"] for f in finished])
+        report = {"dry_run": dry_run, "finished_orders": len(finished), "already_sent": 0,
+                  "before_log_skipped": 0, "to_send": [], "sent": [], "failed": [],
+                  "waiting_retry": [], "gave_up": []}
+        for f in finished:
+            info = summary.get(f["activity_id"])
+            if info is None:
+                if not_before and _parse_utc(f["finished_at"]) < not_before:
+                    report["before_log_skipped"] += 1
+                    continue
+            elif info["succeeded"]:
+                report["already_sent"] += 1
+                continue
+            else:
+                f = dict(f, failed_attempts=info["failed_attempts"], last_attempt=info["last_attempt"])
+                if info["failed_attempts"] >= SWEEP_MAX_FAILED_ATTEMPTS:
+                    report["gave_up"].append(f)
+                    continue
+                last = _parse_utc(info["last_attempt"])
+                if last and last > retry_after:
+                    report["waiting_retry"].append(f)
+                    continue
+            report["to_send"].append(f)
+
+        if not dry_run:
+            for idx, f in enumerate(report["to_send"]):
+                order_cache.touch_sweep()
+                if idx:
+                    time.sleep(1)  # Shipday rate limit
+                entry = {"activity_id": f["activity_id"], "order_id": f["order_id"], "status": f["status"]}
+                try:
+                    raw = _fetch_shipday_order_with_retry(integration, f["activity_id"])
+                    order = raw[0] if isinstance(raw, list) and raw else raw
+                    if not order:
+                        report["failed"].append(dict(entry, error="Could not fetch order from Shipday"))
+                        continue
+                    photos = _extract_pod_photos_from_shipday_order(order, label="Sweep")
+                    details = _verification_details_from_shipday(order, f["status"], photos)
+                    result = integration.submit_verification_result(
+                        activity_id=f["activity_id"], shipday_order_data={},
+                        verification_details=details, max_attempts=1)
+                    entry.update(pod_count=len(photos), avs_status_code=result.get("status_code"))
+                    if result.get("success"):
+                        report["sent"].append(entry)
+                    else:
+                        entry["avs_response"] = str(result.get("error") or result.get("message") or "")[:300]
+                        report["failed"].append(entry)
+                except Exception as e:
+                    report["failed"].append(dict(entry, error=str(e)))
+            order_cache.touch_sweep()
+
+        logger.info(f"[Sweep] dry_run={dry_run} finished={report['finished_orders']} "
+                    f"already_sent={report['already_sent']} to_send={len(report['to_send'])} "
+                    f"sent={len(report['sent'])} failed={len(report['failed'])} "
+                    f"waiting_retry={len(report['waiting_retry'])} gave_up={len(report['gave_up'])}")
+        for f in report["gave_up"]:
+            logger.warning(f"[Sweep] Gave up on {f['activity_id']} after {f['failed_attempts']} failed AVS attempts")
+        return report
+    finally:
+        _sweep_lock.release()
+
+
+def _sweep_loop():
+    time.sleep(120)  # let the service finish starting
+    while True:
+        try:
+            if order_cache.claim_sweep(SWEEP_INTERVAL_MINUTES):
+                run_avs_sweep()
+        except Exception as e:
+            logger.error(f"[Sweep] Run failed: {e}")
+        time.sleep(60)
+
+
+@app.route("/api/v1/admin/sweep", methods=["POST"])
+@require_api_key
+def admin_sweep():
+    """Check for finished Shipday orders that never reached AVS, and optionally resend them.
+    ---
+    tags:
+      - Admin
+    security:
+      - ApiKeyAuth: []
+      - BearerAuth: []
+    parameters:
+      - in: body
+        name: body
+        schema:
+          type: object
+          properties:
+            dry_run:
+              type: boolean
+              default: true
+              description: Only report what would be sent. With false, the sweep runs in the background.
+            lookback_days:
+              type: integer
+              description: Days of Shipday orders to check (default SWEEP_LOOKBACK_DAYS)
+    responses:
+      200:
+        description: Dry-run report
+      202:
+        description: Sweep started in the background; results go to the log and /api/v1/admin/avs-submissions
+      409:
+        description: A sweep ran or is running in the last 5 minutes
+    """
+    data = request.get_json(silent=True) or {}
+    dry_run = data.get("dry_run", True) is not False
+    try:
+        lookback = int(data["lookback_days"]) if data.get("lookback_days") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "lookback_days must be a number"}), 400
+    if dry_run:
+        try:
+            return jsonify(run_avs_sweep(dry_run=True, lookback_days=lookback))
+        except Exception as e:
+            return jsonify({"error": str(e)}), 502
+    if not order_cache.claim_sweep(5):
+        return jsonify({"error": "A sweep ran or is running in the last 5 minutes; try again later"}), 409
+    threading.Thread(target=run_avs_sweep, kwargs={"lookback_days": lookback}, daemon=True).start()
+    return jsonify({"started": True}), 202
+
+
+if SWEEP_ENABLED and SHIPDAY_API_KEY and AVS_VENDOR_ID and AVS_SUBSCRIPTION_KEY:
+    threading.Thread(target=_sweep_loop, daemon=True, name="avs-sweep").start()
 
 
 @app.route("/api/v1/media-types", methods=["GET"])

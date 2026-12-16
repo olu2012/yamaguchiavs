@@ -7,6 +7,7 @@ import requests
 import json
 import re
 import base64
+import time
 from datetime import datetime
 from typing import Dict, List, Optional
 from enum import Enum
@@ -308,10 +309,16 @@ class AVSShipdayIntegration:
 
     # ==================== PHASE 2: SEND TO AVS ====================
 
+    # Waits between attempts when AVS answers 5xx/429 or the call fails outright
+    AVS_RETRY_DELAYS = (30, 120, 300)
+    # (connect, read) seconds; AVS has taken ~5 minutes to answer under load
+    AVS_TIMEOUT = (15, 300)
+
     def submit_verification_result(self,
                                    activity_id: str,
                                    shipday_order_data: Dict,
-                                   verification_details: Dict) -> Dict:
+                                   verification_details: Dict,
+                                   max_attempts: int = 1) -> Dict:
         """
         Submit completed verification result back to AVS
 
@@ -319,10 +326,31 @@ class AVSShipdayIntegration:
             activity_id: The original activityId from AVS
             shipday_order_data: Completed order data from Shipday
             verification_details: Additional verification details collected
+            max_attempts: Total tries when AVS returns 5xx/429 or the request
+                fails (timeout, connection error). Other errors are not retried.
+                Every attempt is written to the submission log.
 
         Returns:
-            Response from AVS API
+            Response from the last AVS attempt
         """
+        result = {}
+        for attempt in range(1, max(1, max_attempts) + 1):
+            result = self._submit_verification_once(activity_id, shipday_order_data, verification_details)
+            code = result.get("status_code")
+            retryable = result.get("exception") or code == 429 or (code or 0) >= 500
+            if result.get("success") or not retryable or attempt >= max_attempts:
+                break
+            delay = self.AVS_RETRY_DELAYS[min(attempt, len(self.AVS_RETRY_DELAYS)) - 1]
+            print(f"[AVS] Attempt {attempt}/{max_attempts} for {activity_id} got {code}; retrying in {delay}s")
+            time.sleep(delay)
+        result["attempts"] = attempt
+        return result
+
+    def _submit_verification_once(self,
+                                  activity_id: str,
+                                  shipday_order_data: Dict,
+                                  verification_details: Dict) -> Dict:
+        """One POST to AVS, logged to the submission log."""
         try:
             # Construct AVS response payload
             avs_response = self._build_avs_response(activity_id, shipday_order_data, verification_details)
@@ -351,7 +379,8 @@ class AVSShipdayIntegration:
             response = requests.post(
                 full_url,
                 headers=headers,
-                json=avs_payload
+                json=avs_payload,
+                timeout=self.AVS_TIMEOUT
             )
 
             print(f"[AVS] Response Status: {response.status_code}")
@@ -385,6 +414,7 @@ class AVSShipdayIntegration:
             return {
                 "success": False,
                 "status_code": 500,
+                "exception": True,
                 "message": f"Exception submitting result: {str(e)}"
             }
 

@@ -200,3 +200,75 @@ def submissions(activity_ids: list | None = None, since: str | None = None,
     except Exception as e:
         logger.error(f"[order_cache] Failed to read AVS submissions: {e}")
         return []
+
+
+def submission_summary(activity_ids: list) -> dict:
+    """Per activity ID: whether any attempt succeeded, how many failed, and the latest attempt time.
+
+    IDs with no logged attempts are left out of the result.
+    """
+    summary = {}
+    if not activity_ids:
+        return summary
+    try:
+        with _submission_conn() as conn:
+            for i in range(0, len(activity_ids), 500):
+                chunk = [str(a) for a in activity_ids[i:i + 500]]
+                rows = conn.execute(
+                    "SELECT activity_id, MAX(success), SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), "
+                    "MAX(submitted_at) FROM avs_submissions "
+                    f"WHERE activity_id IN ({','.join('?' * len(chunk))}) GROUP BY activity_id",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    summary[r[0]] = {"succeeded": bool(r[1]), "failed_attempts": r[2] or 0,
+                                     "last_attempt": r[3]}
+    except Exception as e:
+        logger.error(f"[order_cache] Failed to summarise AVS submissions: {e}")
+    return summary
+
+
+# --- Sweep lease -------------------------------------------------------------
+# gunicorn runs several workers, each with its own sweep thread. A worker may
+# only run the sweep after claiming it here; the UPDATE is atomic in SQLite, so
+# exactly one worker wins each interval.
+
+
+def _sweep_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(_DB_PATH, timeout=30)
+    with conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS sweep_state (name TEXT PRIMARY KEY, last_run DATETIME)")
+        conn.execute("INSERT OR IGNORE INTO sweep_state (name, last_run) VALUES ('avs', '2000-01-01 00:00:00')")
+    return conn
+
+
+def claim_sweep(interval_minutes: int) -> bool:
+    """Return True if this caller may run the sweep now (none ran in the last interval)."""
+    try:
+        conn = _sweep_conn()
+        try:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE sweep_state SET last_run = datetime('now') "
+                    "WHERE name = 'avs' AND last_run <= datetime('now', ?)",
+                    (f"-{int(interval_minutes)} minutes",),
+                )
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"[order_cache] Failed to claim sweep: {e}")
+        return False
+
+
+def touch_sweep() -> None:
+    """Mark the sweep as still running, so no other worker claims it mid-run."""
+    try:
+        conn = _sweep_conn()
+        try:
+            with conn:
+                conn.execute("UPDATE sweep_state SET last_run = datetime('now') WHERE name = 'avs'")
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"[order_cache] Failed to touch sweep: {e}")
