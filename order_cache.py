@@ -272,3 +272,49 @@ def touch_sweep() -> None:
             conn.close()
     except Exception as e:
         logger.error(f"[order_cache] Failed to touch sweep: {e}")
+
+
+SWEEP_REPORT_KEEP = 20
+
+
+def save_sweep_report(report_json: str) -> None:
+    """Keep the newest SWEEP_REPORT_KEEP sweep reports (JSON text)."""
+    try:
+        conn = sqlite3.connect(_DB_PATH, timeout=30)
+        try:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS sweep_reports ("
+                    "  id INTEGER PRIMARY KEY AUTOINCREMENT, report TEXT NOT NULL,"
+                    "  finished_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+                )
+                conn.execute("INSERT INTO sweep_reports (report) VALUES (?)", (report_json,))
+                conn.execute(
+                    "DELETE FROM sweep_reports WHERE id NOT IN "
+                    "(SELECT id FROM sweep_reports ORDER BY id DESC LIMIT ?)", (SWEEP_REPORT_KEEP,)
+                )
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"[order_cache] Failed to save sweep report: {e}")
+
+
+def recent_sweep_reports(limit: int = 1) -> list:
+    """Newest sweep reports first: [{"report": <json text>, "finished_at": ...}]."""
+    try:
+        conn = sqlite3.connect(_DB_PATH, timeout=30)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS sweep_reports ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT, report TEXT NOT NULL,"
+                "  finished_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+            )
+            rows = conn.execute(
+                "SELECT report, finished_at FROM sweep_reports ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [{"report": r[0], "finished_at": r[1]} for r in rows]
+    except Exception as e:
+        logger.error(f"[order_cache] Failed to read sweep reports: {e}")
+        return []

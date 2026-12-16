@@ -2526,7 +2526,7 @@ def refire_all():
 
 SWEEP_ENABLED = os.getenv("SWEEP_ENABLED", "true").lower() == "true"
 SWEEP_INTERVAL_MINUTES = int(os.getenv("SWEEP_INTERVAL_MINUTES", 30))
-SWEEP_LOOKBACK_DAYS = int(os.getenv("SWEEP_LOOKBACK_DAYS", 14))
+SWEEP_LOOKBACK_DAYS = int(os.getenv("SWEEP_LOOKBACK_DAYS", 7))
 # Leave fresh orders to the webhook path (60s POD wait + up to 3 AVS attempts)
 SWEEP_MIN_AGE_MINUTES = int(os.getenv("SWEEP_MIN_AGE_MINUTES", 60))
 # Minimum gap after a failed attempt before the sweep tries that order again
@@ -2552,8 +2552,17 @@ def _parse_utc(value) -> Optional[datetime]:
         return None
 
 
+# Shipday's POST /orders/query allows 5 requests a minute, returns at most 100
+# orders per call, and reports the limit as HTTP 400 "rate limit exceeded".
+SHIPDAY_QUERY_GAP_SECONDS = 13
+
+
+def _shipday_rate_limited(code, data) -> bool:
+    return code == 429 or (code == 400 and "rate limit" in str(data).lower())
+
+
 def _query_recent_shipday_orders(integration, lookback_days: int) -> list:
-    """All Shipday orders placed in the last lookback_days, paging 100 at a time."""
+    """All Shipday orders placed in the last lookback_days, 100 per call, paced for the rate limit."""
     now = datetime.utcnow()
     start = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2561,16 +2570,18 @@ def _query_recent_shipday_orders(integration, lookback_days: int) -> list:
     while True:
         for attempt in range(4):
             code, data = integration.query_shipday_orders(start, end, None, cursor, cursor + page - 1)
-            if code != 429:
+            if not _shipday_rate_limited(code, data):
                 break
-            time.sleep(2 ** (attempt + 2))
+            logger.info(f"[Sweep] Shipday rate limit at cursor {cursor}; waiting 65s")
+            time.sleep(65)
         if code != 200 or not isinstance(data, list):
             raise RuntimeError(f"Shipday order query failed at cursor {cursor}: {code} {str(data)[:200]}")
         orders += data
         if len(data) < page:
             return orders
         cursor += page
-        time.sleep(1)
+        order_cache.touch_sweep()
+        time.sleep(SHIPDAY_QUERY_GAP_SECONDS)
 
 
 def run_avs_sweep(dry_run: bool = False, lookback_days: Optional[int] = None) -> Dict:
@@ -2650,7 +2661,12 @@ def run_avs_sweep(dry_run: bool = False, lookback_days: Optional[int] = None) ->
                     f"waiting_retry={len(report['waiting_retry'])} gave_up={len(report['gave_up'])}")
         for f in report["gave_up"]:
             logger.warning(f"[Sweep] Gave up on {f['activity_id']} after {f['failed_attempts']} failed AVS attempts")
+        order_cache.save_sweep_report(json.dumps(report))
         return report
+    except Exception as e:
+        logger.error(f"[Sweep] Run failed: {e}")
+        order_cache.save_sweep_report(json.dumps({"dry_run": dry_run, "error": str(e)}))
+        raise
     finally:
         _sweep_lock.release()
 
@@ -2661,15 +2677,15 @@ def _sweep_loop():
         try:
             if order_cache.claim_sweep(SWEEP_INTERVAL_MINUTES):
                 run_avs_sweep()
-        except Exception as e:
-            logger.error(f"[Sweep] Run failed: {e}")
+        except Exception:
+            pass  # already logged and saved as a report
         time.sleep(60)
 
 
-@app.route("/api/v1/admin/sweep", methods=["POST"])
+@app.route("/api/v1/admin/sweep", methods=["GET", "POST"])
 @require_api_key
 def admin_sweep():
-    """Check for finished Shipday orders that never reached AVS, and optionally resend them.
+    """Find finished Shipday orders that never reached AVS (POST starts a check, GET shows reports).
     ---
     tags:
       - Admin
@@ -2677,6 +2693,11 @@ def admin_sweep():
       - ApiKeyAuth: []
       - BearerAuth: []
     parameters:
+      - name: limit
+        in: query
+        type: integer
+        default: 1
+        description: (GET) How many recent sweep reports to return, newest first
       - in: body
         name: body
         schema:
@@ -2685,34 +2706,44 @@ def admin_sweep():
             dry_run:
               type: boolean
               default: true
-              description: Only report what would be sent. With false, the sweep runs in the background.
+              description: (POST) Only report what would be sent; false resends them
             lookback_days:
               type: integer
-              description: Days of Shipday orders to check (default SWEEP_LOOKBACK_DAYS)
+              description: (POST) Days of Shipday orders to check (default SWEEP_LOOKBACK_DAYS)
     responses:
       200:
-        description: Dry-run report
+        description: (GET) Recent sweep reports
       202:
-        description: Sweep started in the background; results go to the log and /api/v1/admin/avs-submissions
+        description: (POST) Sweep started in the background; GET this endpoint for the report
       409:
-        description: A sweep ran or is running in the last 5 minutes
+        description: (POST) A sweep ran or is running in the last 5 minutes
     """
+    if request.method == "GET":
+        try:
+            limit = max(1, min(int(request.args.get("limit", 1)), order_cache.SWEEP_REPORT_KEEP))
+        except ValueError:
+            limit = 1
+        rows = order_cache.recent_sweep_reports(limit)
+        for row in rows:
+            try:
+                row["report"] = json.loads(row["report"])
+            except (TypeError, ValueError):
+                pass
+        return jsonify({"count": len(rows), "reports": rows})
+
     data = request.get_json(silent=True) or {}
     dry_run = data.get("dry_run", True) is not False
     try:
         lookback = int(data["lookback_days"]) if data.get("lookback_days") else None
     except (TypeError, ValueError):
         return jsonify({"error": "lookback_days must be a number"}), 400
-    if dry_run:
-        try:
-            return jsonify(run_avs_sweep(dry_run=True, lookback_days=lookback))
-        except Exception as e:
-            return jsonify({"error": str(e)}), 502
+    # Paging Shipday takes minutes (5 queries/min), so even a dry run goes to the background
     if not order_cache.claim_sweep(5):
         return jsonify({"error": "A sweep ran or is running in the last 5 minutes; try again later"}), 409
-    threading.Thread(target=run_avs_sweep, kwargs={"lookback_days": lookback}, daemon=True).start()
-    return jsonify({"started": True}), 202
-
+    threading.Thread(target=run_avs_sweep, kwargs={"dry_run": dry_run, "lookback_days": lookback},
+                     daemon=True).start()
+    return jsonify({"started": True, "dry_run": dry_run,
+                    "message": "Running in the background; GET /api/v1/admin/sweep for the report"}), 202
 
 if SWEEP_ENABLED and SHIPDAY_API_KEY and AVS_VENDOR_ID and AVS_SUBSCRIPTION_KEY:
     threading.Thread(target=_sweep_loop, daemon=True, name="avs-sweep").start()
