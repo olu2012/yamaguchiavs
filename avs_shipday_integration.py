@@ -119,10 +119,6 @@ class AVSShipdayIntegration:
                         'activityId': req_activity_id,
                         'shipdayOrderId': shipday_order.get('orderId')
                     })
-                    if req_activity_id:
-                        order_cache.record_single_activity(
-                            req_activity_id, request.get('cif', ''), request.get('customerName', ''),
-                            request.get('address', ''), shipday_order.get('orderId'))
 
             # Return success response
             if created_tasks:
@@ -145,48 +141,6 @@ class AVSShipdayIntegration:
                 "message": f"Error processing request: {str(e)}",
                 "requestId": None
             }
-
-    @staticmethod
-    def _payload_for_log(avs_response: Dict) -> str:
-        """The result sent to AVS as JSON, with media bytes removed (kept for the status endpoint)."""
-        try:
-            slim = dict(avs_response)
-            slim['addressMedia'] = [{k: v for k, v in (m or {}).items() if k != 'contentBase64'}
-                                    for m in (avs_response.get('addressMedia') or [])]
-            return json.dumps(slim)
-        except Exception:
-            return None
-
-    @staticmethod
-    def bulk_record_to_request(record: Dict) -> Dict:
-        """Map one record of an AVS bulk batch (spec Part 3.3) to our internal verification request."""
-        profile = record.get('profileData') or {}
-
-        def text(source, key):
-            value = source.get(key)
-            return str(value).strip() if value is not None else ''
-
-        name = ' '.join(part for part in (text(profile, 'firstname'), text(profile, 'middlename'),
-                                          text(profile, 'lastname')) if part)
-        address = text(record, 'fullAddress') or ', '.join(part for part in (
-            text(record, k) for k in ('street', 'town', 'lcda', 'lga', 'city', 'state', 'country')) if part)
-        landmark = text(record, 'landmark')
-        notes = [part for part in (text(record, 'additionalInformation'),
-                                   f"Landmark: {landmark}" if landmark else '') if part]
-        phone_raw = text(profile, 'phoneNumber')
-        return {
-            'activityId': text(record, 'activityId'),
-            'customerName': name or 'Unknown Customer',
-            'address': address,
-            'customerPhoneNumber': AVSShipdayIntegration._extract_phone(phone_raw)
-            or AVSShipdayIntegration.PLACEHOLDER_PHONE,
-            'cif': text(profile, 'cif'),
-            'additionalInformation': ' | '.join(notes),
-        }
-
-    def create_bulk_shipday_order(self, record: Dict) -> Optional[Dict]:
-        """Create the Shipday order for one bulk record; the Shipday response, or None on failure."""
-        return self._create_shipday_order(self.bulk_record_to_request(record))
 
     def _normalize_avs_payload(self, avs_data: Dict) -> Dict:
         """
@@ -323,8 +277,7 @@ class AVSShipdayIntegration:
             response = requests.post(
                 shipday_url,
                 headers=headers,
-                json=shipday_payload,
-                timeout=60
+                json=shipday_payload
             )
 
             print(f"[Shipday] Response Status: {response.status_code}")
@@ -434,8 +387,7 @@ class AVSShipdayIntegration:
             print(f"[AVS] Response Body: {response.text[:500] if response.text else 'empty'}")
 
             order_cache.log_submission(activity_id, avs_response.get('verificationStatus'),
-                                       response.status_code == 200, response.status_code, response.text,
-                                       self._payload_for_log(avs_response))
+                                       response.status_code == 200, response.status_code, response.text)
 
             if response.status_code == 200:
                 try:
