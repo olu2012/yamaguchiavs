@@ -4,6 +4,8 @@ Provides REST API endpoints for bidirectional AVS and Shipday integration.
 """
 
 import os
+import sqlite3
+import hashlib
 import re
 import json
 import logging
@@ -1963,6 +1965,478 @@ def bulk_submit_status(batch_id: str):
         return jsonify({"found": False, "message": "Batch not found"}), 404
 
     return jsonify(job), 200
+
+
+# ==================== AVS BULK API (spec v2.0 Part 3) ====================
+# AVS posts up to 5,000 addresses per batch. Every batch and its records are saved
+# in one transaction before we acknowledge (spec 3.4). A single worker then creates
+# the Shipday orders at a steady pace (Shipday rate-limits bursts), retrying
+# failures; results go back per address through the Feedback API (spec 3.6.5),
+# exactly like single submissions.
+
+BULK_V2_MAX = 5000
+BULK_DISPATCH_GAP_SECONDS = float(os.getenv("BULK_DISPATCH_GAP_SECONDS", 2))
+BULK_DISPATCH_MAX_ATTEMPTS = int(os.getenv("BULK_DISPATCH_MAX_ATTEMPTS", 6))
+BULK_DISPATCH_ENABLED = os.getenv("BULK_DISPATCH_ENABLED", "true").lower() == "true"
+STATUS_MAX_IDS = int(os.getenv("STATUS_MAX_IDS", 500))
+_BULK_GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _utc_iso(value=None) -> str:
+    """ISO 8601 UTC 'YYYY-MM-DDTHH:MM:SSZ' from a datetime or SQLite 'YYYY-MM-DD HH:MM:SS' text."""
+    if value is None:
+        return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return str(value).replace(" ", "T")[:19] + "Z"
+
+
+def _bulk_ack(status_code: int, message: str, data: dict, request_id: str, received: int,
+              accepted: int, rejected: int, errors: list) -> dict:
+    """Acknowledgement body in the shape of spec 3.4."""
+    submitted = data.get("recordCount")
+    return {
+        "isSuccessful": status_code in (200, 202),
+        "statusCode": status_code,
+        "message": message,
+        "batchReference": data.get("batchReference"),
+        "vendorId": data.get("vendorId"),
+        "submittedRecordCount": submitted if isinstance(submitted, int) else len(data.get("addresses") or []),
+        "receivedRecordCount": received,
+        "acceptedRecordCount": accepted,
+        "rejectedRecordCount": rejected,
+        "isComplete": status_code in (200, 202) and rejected == 0 and accepted == received,
+        "requestId": request_id,
+        "receivedAt": _utc_iso(),
+        "errors": errors,
+    }
+
+
+def _validate_bulk_record(record) -> list:
+    """Problems with one bulk record (spec 3.5); empty when it can be accepted."""
+    if not isinstance(record, dict):
+        return ["Record must be a JSON object."]
+    problems = []
+    profile = record.get("profileData")
+    if not isinstance(profile, dict):
+        problems.append("profileData is required and must be an object.")
+        profile = {}
+    activity_id = str(record.get("activityId") or "").strip()
+    if not activity_id:
+        problems.append("activityId is required.")
+    elif not _BULK_GUID_RE.match(activity_id):
+        problems.append("activityId must be a GUID.")
+    for field in ("cif", "firstname", "lastname"):
+        if not str(profile.get(field) or "").strip():
+            problems.append(f"profileData.{field} is required.")
+    if not str(record.get("fullAddress") or "").strip():
+        problems.append("fullAddress is required.")
+    for field, limit in (("latitude", 90), ("longitude", 180)):
+        value = record.get(field)
+        if value not in (None, ""):
+            try:
+                if abs(float(value)) > limit:
+                    problems.append(f"{field} must be between -{limit} and {limit}.")
+            except (TypeError, ValueError):
+                problems.append(f"{field} must be a number.")
+    return problems
+
+
+@app.route("/api/v1/address-verifications/bulk", methods=["POST"])
+@require_api_key
+def bulk_v2_submit():
+    """Bulk address submission (AVS spec v2.0 Part 3): up to 5,000 addresses per batch.
+    ---
+    tags:
+      - AVS Integration
+    security:
+      - ApiKeyAuth: []
+      - BearerAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required: [vendorId, batchReference, recordCount, addresses]
+          properties:
+            vendorId:
+              type: string
+              example: "YAMAGUCHI"
+            batchReference:
+              type: string
+              example: "AVS-BATCH-20261106-001"
+            recordCount:
+              type: integer
+              example: 1
+            addresses:
+              type: array
+              maxItems: 5000
+              items:
+                type: object
+                required: [activityId, fullAddress, profileData]
+                properties:
+                  activityId:
+                    type: string
+                    example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                  profileData:
+                    type: object
+                    properties:
+                      firstname: {type: string}
+                      lastname: {type: string}
+                      middlename: {type: string}
+                      alias: {type: string}
+                      email: {type: string}
+                      phoneNumber: {type: string}
+                      gender: {type: string}
+                      cif: {type: string}
+                  fullAddress: {type: string}
+                  state: {type: string}
+                  city: {type: string}
+                  lga: {type: string}
+                  lcda: {type: string}
+                  street: {type: string}
+                  town: {type: string}
+                  landmark: {type: string}
+                  country: {type: string}
+                  additionalInformation: {type: string}
+                  latitude: {type: string}
+                  longitude: {type: string}
+    responses:
+      202:
+        description: New batch saved and accepted (isComplete false if some records were rejected)
+      200:
+        description: Replay of an already accepted batch (same batchReference and payload); original acknowledgement
+      400:
+        description: Batch invalid, or every record rejected; nothing was saved
+      401:
+        description: Unauthorized
+      409:
+        description: batchReference already used with a different payload
+      500:
+        description: Batch could not be saved; safe to retry
+    """
+    data = request.get_json(silent=True)
+    request_id = str(uuid.uuid4())
+    if not isinstance(data, dict):
+        body = _bulk_ack(400, "Request body must be a JSON object.", {}, request_id, 0, 0, 0,
+                         [{"message": "Invalid JSON body."}])
+        return jsonify(body), 400
+
+    addresses = data.get("addresses")
+    count = len(addresses) if isinstance(addresses, list) else 0
+    batch_errors = []
+    if not str(data.get("vendorId") or "").strip():
+        batch_errors.append("vendorId is required.")
+    if not str(data.get("batchReference") or "").strip():
+        batch_errors.append("batchReference is required.")
+    if not isinstance(addresses, list) or not addresses:
+        batch_errors.append("addresses must be a non-empty array.")
+    elif count > BULK_V2_MAX:
+        batch_errors.append(f"A batch may hold at most {BULK_V2_MAX} records; received {count}.")
+    if not isinstance(data.get("recordCount"), int) or isinstance(data.get("recordCount"), bool):
+        batch_errors.append("recordCount is required and must be an integer.")
+    elif data["recordCount"] != count:
+        batch_errors.append(f"recordCount ({data['recordCount']}) does not match the number of addresses ({count}).")
+    if batch_errors:
+        body = _bulk_ack(400, "Bulk submission failed validation.", data, request_id, 0, 0, count,
+                         [{"message": m} for m in batch_errors])
+        return jsonify(body), 400
+
+    batch_reference = str(data["batchReference"]).strip()
+    payload_hash = hashlib.sha256(
+        json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def replay_or_conflict(existing):
+        if existing["payload_hash"] == payload_hash:
+            ack = json.loads(existing["ack"])
+            ack["statusCode"] = 200
+            return jsonify(ack), 200
+        body = _bulk_ack(409, "batchReference was already used with a different payload.", data,
+                         existing["request_id"], 0, 0, count,
+                         [{"message": f"batchReference {batch_reference} already exists."}])
+        return jsonify(body), 409
+
+    existing = order_cache.get_bulk_batch(batch_reference)
+    if existing:
+        return replay_or_conflict(existing)
+
+    # Per-record validation; duplicates inside the batch reject every copy
+    ids = [str((r or {}).get("activityId") or "").strip() if isinstance(r, dict) else "" for r in addresses]
+    seen = {}
+    for a in ids:
+        if a:
+            seen[a] = seen.get(a, 0) + 1
+    already_held = order_cache.known_activity_ids([a for a in seen if _BULK_GUID_RE.match(a)])
+
+    errors, accepted = [], []
+    for record, activity_id in zip(addresses, ids):
+        problems = _validate_bulk_record(record)
+        if activity_id and seen.get(activity_id, 0) > 1:
+            problems.append("activityId appears more than once in this batch.")
+        if activity_id in already_held:
+            problems.append("activityId was already received (in an earlier batch or single submission).")
+        if problems:
+            errors.append({"activityId": activity_id or None, "message": " ".join(problems)})
+            continue
+        mapped = AVSShipdayIntegration.bulk_record_to_request(record)
+        accepted.append({
+            "activity_id": activity_id,
+            "cif": mapped["cif"],
+            "customer_name": mapped["customerName"],
+            "address": mapped["address"],
+            "request": json.dumps(record, ensure_ascii=False),
+        })
+
+    if not accepted:
+        body = _bulk_ack(400, "Bulk submission failed validation.", data, request_id, 0, 0, count, errors)
+        return jsonify(body), 400
+
+    message = ("Bulk address submission received successfully." if not errors else
+               f"Bulk address submission received; {len(errors)} record(s) rejected.")
+    ack = _bulk_ack(202, message, data, request_id, count, len(accepted), len(errors), errors)
+    try:
+        order_cache.create_bulk_batch({
+            "batch_reference": batch_reference, "vendor_id": str(data["vendorId"]), "request_id": request_id,
+            "payload_hash": payload_hash, "record_count": count, "accepted": len(accepted),
+            "rejected": len(errors), "ack": json.dumps(ack),
+        }, accepted)
+    except sqlite3.IntegrityError:
+        # A concurrent identical submission won the race, or an activityId was taken meanwhile
+        existing = order_cache.get_bulk_batch(batch_reference)
+        if existing:
+            return replay_or_conflict(existing)
+        logger.error(f"[BulkV2] Batch {batch_reference}: activity ID conflict while saving")
+        body = _bulk_ack(409, "An activityId in this batch was received at the same time by another request.",
+                         data, request_id, 0, 0, count, [{"message": "Retry the batch."}])
+        return jsonify(body), 409
+    except Exception as e:
+        logger.error(f"[BulkV2] Batch {batch_reference} could not be saved: {e}")
+        body = _bulk_ack(500, "Internal vendor processing error; the batch was not saved.", data, request_id,
+                         0, 0, count, [{"message": "Batch not saved; safe to retry."}])
+        return jsonify(body), 500
+
+    logger.info(f"[BulkV2] Batch {batch_reference} saved: {len(accepted)} accepted, {len(errors)} rejected "
+                f"(requestId {request_id})")
+    return jsonify(ack), 202
+
+
+@app.route("/api/v1/address-verifications/bulk/<path:batch_reference>", methods=["GET"])
+@require_api_key
+def bulk_v2_batch(batch_reference: str):
+    """Reconciliation for one bulk batch (spec 3.7): counts and per-record dispatch state.
+    ---
+    tags:
+      - AVS Integration
+    security:
+      - ApiKeyAuth: []
+      - BearerAuth: []
+    parameters:
+      - in: path
+        name: batch_reference
+        type: string
+        required: true
+      - name: records
+        in: query
+        type: string
+        description: "Include records: 'all', or a status (queued, processing, dispatched, error, failed)"
+    responses:
+      200:
+        description: Batch reconciliation
+      404:
+        description: Unknown batchReference
+    """
+    batch = order_cache.get_bulk_batch(batch_reference)
+    if not batch:
+        return jsonify({"found": False, "batchReference": batch_reference}), 404
+    counts = order_cache.batch_activity_counts(batch_reference)
+    ack = json.loads(batch["ack"])
+    ids = [r["activity_id"] for r in order_cache.batch_activities(batch_reference)]
+    sent = order_cache.latest_successful_submissions(ids)
+    outcomes = {"verified": 0, "failed": 0, "returned": 0}
+    for s in sent.values():
+        key = {VerificationStatus.SUCCESS.value: "verified", VerificationStatus.FAILED.value: "failed",
+               VerificationStatus.RETURNED.value: "returned"}.get(s["verification_status"])
+        if key:
+            outcomes[key] += 1
+    result = {
+        "found": True,
+        "batchReference": batch_reference,
+        "vendorId": batch["vendor_id"],
+        "requestId": batch["request_id"],
+        "receivedAt": _utc_iso(batch["received_at"]),
+        "submittedRecordCount": batch["record_count"],
+        "acceptedRecordCount": batch["accepted"],
+        "rejectedRecordCount": batch["rejected"],
+        "rejected": ack.get("errors", []),
+        "dispatch": counts,
+        "resultsSentToAvs": dict(outcomes, total=len(sent)),
+        "awaitingResult": len(ids) - len(sent),
+    }
+    which = request.args.get("records")
+    if which:
+        result["records"] = order_cache.batch_activities(batch_reference, None if which == "all" else [which])
+    return jsonify(result)
+
+
+def _dispatch_bulk_activity(integration, item: dict) -> None:
+    """Create the Shipday order for one queued bulk activity and record the outcome."""
+    activity_id = item["activity_id"]
+    if order_cache.lookup_by_activity_id(activity_id):
+        # Already in Shipday (e.g. crash after creation, before marking): don't create twice
+        order_cache.mark_activity(activity_id, "dispatched", order_cache.lookup_by_activity_id(activity_id),
+                                  count_attempt=False)
+        return
+    attempt = item["attempts"] + 1
+    try:
+        order = integration.create_bulk_shipday_order(json.loads(item["request"]))
+    except Exception as e:
+        order, error = None, str(e)
+    else:
+        error = None if order else "Shipday did not create the order (see logs)"
+    if order:
+        order_cache.mark_activity(activity_id, "dispatched", order.get("orderId"))
+        return
+    if attempt >= BULK_DISPATCH_MAX_ATTEMPTS:
+        order_cache.mark_activity(activity_id, "failed", error=error)
+        logger.error(f"[BulkV2] Gave up creating Shipday order for {activity_id} after {attempt} attempts")
+    else:
+        # 1, 4, 9, 16, 25 minutes
+        order_cache.mark_activity(activity_id, "error", error=error, retry_in_minutes=attempt * attempt)
+
+
+def _bulk_dispatch_loop():
+    """Keep the bulk lease while alive and work through queued records one at a time."""
+    time.sleep(30)
+    while True:
+        try:
+            if order_cache.claim_lease("bulk", 5):
+                integration = get_integration()
+                while True:
+                    order_cache.touch_lease("bulk")
+                    item = order_cache.next_bulk_activity()
+                    if item:
+                        _dispatch_bulk_activity(integration, item)
+                        time.sleep(BULK_DISPATCH_GAP_SECONDS)
+                    else:
+                        time.sleep(15)
+        except Exception as e:
+            logger.error(f"[BulkV2] Dispatcher error: {e}")
+        time.sleep(60)
+
+
+# ==================== STATUS VERIFICATION (spec v2.0 Part 2.9) ====================
+
+_FINDINGS_FIELDS = ("visitDate", "addressExists", "isResidentialAddress", "isCustomerResidence",
+                    "isCustomerKnown", "relationshipWithPersonMet", "nameOfPersonMet", "easeOfLocation",
+                    "comments", "additionalComments", "receivedDate", "metOthers", "addressMedia", "reportUrl")
+_STAGES = {"queued": "Received", "processing": "Received", "error": "Received", "failed": "Received",
+           "dispatched": "Assigned to field team"}
+
+
+@app.route("/vendor/address-verification/status", methods=["POST"])
+@require_api_key
+def verification_status_v2():
+    """Where addresses stand (AVS spec v2.0 Part 2.9). Read-only.
+    ---
+    tags:
+      - AVS Integration
+    security:
+      - ApiKeyAuth: []
+      - BearerAuth: []
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          required: [vendorId, requestIds]
+          properties:
+            vendorId:
+              type: string
+            requestIds:
+              type: array
+              description: AVS activityId values (activityIds is accepted as an alias)
+              items:
+                type: string
+    responses:
+      200:
+        description: One item per known activityId; unknown ones in notFoundRequestIds
+      400:
+        description: Empty or malformed requestIds, invalid GUID, or too many values
+      401:
+        description: Unauthorized
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"statusCode": 400, "status": "error", "message": "Invalid request payload."}), 400
+    vendor_id = data.get("vendorId")
+    ids = data.get("requestIds", data.get("activityIds"))
+    problem = None
+    if not str(vendor_id or "").strip():
+        problem = "vendorId is required."
+    elif not isinstance(ids, list) or not ids:
+        problem = "requestIds must be a non-empty array."
+    elif len(ids) > STATUS_MAX_IDS:
+        problem = f"At most {STATUS_MAX_IDS} requestIds per call."
+    else:
+        bad = [i for i in ids if not isinstance(i, str) or not _BULK_GUID_RE.match(i.strip())]
+        if bad:
+            problem = f"Invalid GUID: {bad[0]}"
+    if problem:
+        return jsonify({"statusCode": 400, "status": "error", "message": problem}), 400
+
+    ids = list(dict.fromkeys(i.strip() for i in ids))
+    held = order_cache.activities(ids)
+    sent = order_cache.latest_successful_submissions(ids)
+    in_shipday = order_cache.order_map_activity_ids(ids)
+
+    items, not_found = [], []
+    for activity_id in ids:
+        activity = held.get(activity_id)
+        result = sent.get(activity_id)
+        if not activity and not result and activity_id not in in_shipday:
+            not_found.append(activity_id)
+            continue
+        payload = {}
+        if result and result.get("payload"):
+            try:
+                payload = json.loads(result["payload"])
+            except ValueError:
+                payload = {}
+        item = {
+            "activityId": activity_id,
+            "customerName": payload.get("customerName") or (activity or {}).get("customer_name") or "",
+            "address": payload.get("address") or (activity or {}).get("address") or "",
+        }
+        if result:
+            item.update({
+                "verificationStatus": result["verification_status"],
+                "verificationStage": "Completed",
+                "lastUpdated": _utc_iso(result["submitted_at"]),
+            })
+            item.update({k: payload[k] for k in _FINDINGS_FIELDS if k in payload})
+        else:
+            stage = _STAGES.get((activity or {}).get("status"), "Assigned to field team")
+            item.update({
+                "verificationStatus": VerificationStatus.PENDING.value,
+                "verificationStage": stage,
+                "lastUpdated": _utc_iso((activity or {}).get("updated_at")) if activity else _utc_iso(),
+            })
+        items.append(item)
+
+    return jsonify({
+        "statusCode": 200,
+        "status": "success",
+        "message": "Status retrieved successfully.",
+        "vendorId": vendor_id,
+        "addressVerificationResponses": items,
+        "notFoundRequestIds": not_found,
+    })
+
+
+if BULK_DISPATCH_ENABLED and SHIPDAY_API_KEY and AVS_VENDOR_ID and AVS_SUBSCRIPTION_KEY:
+    threading.Thread(target=_bulk_dispatch_loop, daemon=True, name="bulk-dispatch").start()
 
 
 # ==================== UTILITY ENDPOINTS ====================
